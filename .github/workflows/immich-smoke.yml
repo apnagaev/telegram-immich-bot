@@ -1,0 +1,54 @@
+name: Immich server smoke test
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - tests/smoke_immich.py
+      - .github/workflows/immich-smoke.yml
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['v3.4.3', 'v4.0.0']
+    env:
+      VERSION: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - name: Start disposable database, Valkey and Immich
+        run: |
+          docker network create smoke
+          export DB_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$DB_PASSWORD"
+          docker run -d --network smoke --name database --shm-size=128m \
+            -e POSTGRES_PASSWORD="$DB_PASSWORD" -e POSTGRES_DB=immich \
+            ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0@sha256:bcf63357191b76a916ae5eb93464d65c07511da41e3bf7a8416db519b40b1c23
+          docker run -d --network smoke --name redis docker.io/valkey/valkey:9@sha256:3add1a336a920ea54770a001ab6feb3da5fceea96a40373a3a2cd469b815f0b7
+          docker pull "ghcr.io/immich-app/immich-server:$VERSION"
+          timeout 90 bash -c 'until docker exec database pg_isready -U postgres -d immich -h 127.0.0.1; do sleep 2; done'
+          docker run -d --network smoke --name immich-ci -p 127.0.0.1::2283 \
+            -e DB_PASSWORD -e DB_DATABASE_NAME=immich -e DB_USERNAME=postgres \
+            -e DB_HOSTNAME=database -e REDIS_HOSTNAME=redis -e IMMICH_WORKERS_INCLUDE=api \
+            "ghcr.io/immich-app/immich-server:$VERSION"
+      - name: Verify the API with a generated photo and a limited key
+        run: |
+          address=$(docker port immich-ci 2283/tcp)
+          PYTHONPATH=. python tests/smoke_immich.py "$VERSION" "${address##*:}"
+      - name: Clean up disposable containers
+        if: always()
+        run: |
+          docker rm -fv immich-ci redis database || true
+          docker network rm smoke || true
