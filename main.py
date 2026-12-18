@@ -11,12 +11,12 @@ import json
 import hashlib
 import uuid
 import fcntl
-from datetime import datetime
+from datetime import datetime, timezone
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
-from io import BytesIO
-from PIL import Image, ExifTags
+from html import escape
+from threading import Lock
 from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.error import RetryAfter, TelegramError
 from telegram.ext import ApplicationBuilder, ContextTypes, MessageHandler, filters, CommandHandler, CallbackQueryHandler
@@ -42,9 +42,6 @@ HISTORY_FILE = os.path.join(IMPORT_DIR, "bot_history.json")
 USER_MAPPING_FILE = os.path.join(IMPORT_DIR, "user_mapping.json")
 
 TEMP_DIR = os.getenv("TEMP_DIR", "/tmp/bot_downloads")
-if os.path.exists(TEMP_DIR):
-    shutil.rmtree(TEMP_DIR)
-os.makedirs(TEMP_DIR, exist_ok=True)
 
 INSTANCE_ID = os.getenv("HOSTNAME", str(uuid.uuid4()))
 INSTANCE_SHORT = hashlib.md5(INSTANCE_ID.encode()).hexdigest()[:8]
@@ -101,6 +98,7 @@ ARCHIVE_EXTS = (".zip", ".rar", ".7z", ".tar", ".gz")
 WATCH_EXTS = SUPPORTED_MEDIA_EXTS + ARCHIVE_EXTS
 SPECIAL_DIRS = {"corrupted", "failed_extraction", "unsupported_files", "tg-immich-bot"}
 SERVICE_FILES = {"put_files_here.txt", "bot_history.json", "user_mapping.json"}
+SERVICE_FILES.update({os.path.basename(USER_MAPPING_FILE) + ".lock", os.path.basename(HISTORY_FILE) + ".lock"})
 
 # --- TELETHON CONFIG ---
 API_ID = int(os.getenv("TELEGRAM_API_ID", "0"))
@@ -151,23 +149,17 @@ async def init_telethon_client():
 # --- GLOBALS ---
 USER_TAGS_MEM = {}
 ALBUM_CACHE = {}
+# Serialize first lookup/create for a given user and album, not the uploads.
+ALBUM_LOCKS = [Lock() for _ in range(32)]
 
 REQUIRED_PERMISSIONS = {
-    "user.read": "Чтение профиля пользователя (email, имя)",
-    "asset": "Базовый доступ к ассетам",
-    "asset.read": "Чтение метаданных ассетов (проверка дубликатов)",
-    "asset.download": "Скачивание оригиналов файлов",
-    "asset.upload": "Загрузка новых фото/видео",
-    "asset.update": "Обновление описания ассетов",
-    "album": "Базовый доступ к альбомам",
-    "album.read": "Поиск существующих альбомов",
-    "album.create": "Создание альбомов (Telegram Upload)",
-    "albumAsset.create": "Добавление ассетов в альбомы"
+    "user.read": "Чтение профиля для привязки аккаунта",
+    "asset.upload": "Загрузка фото и видео, проверка дубликатов",
+    "asset.update": "Обновление описания фото и видео",
+    "album.read": "Поиск альбомов",
+    "album.create": "Создание альбомов",
+    "albumAsset.create": "Добавление файлов в альбомы",
 }
-
-if not TOKEN:
-    logging.error("Variabile d'ambiente TELEGRAM_TOKEN mancante!")
-    exit(1)
 
 
 # --- ATOMIC JSON WRITE ---
@@ -390,349 +382,37 @@ async def telethon_download_to_path(message, dest_path):
     return dest_path
 
 
-# --- PERMISSION CHECK (полностью синхронная, запускается в пуле потоков) ---
-def _get_error_detail(resp):
-    try:
-        data = resp.json()
-        if isinstance(data, dict):
-            msg = data.get("message") or data.get("error") or data.get("detail")
-            if msg:
-                return str(msg)[:200]
-            if "errors" in data and isinstance(data["errors"], list):
-                return "; ".join(str(e) for e in data["errors"][:3])[:200]
-    except Exception:
-        pass
-    try:
-        return resp.text[:200]
-    except Exception:
-        return ""
-
-
-def _extract_asset_id_from_response(data):
-    if isinstance(data, dict):
-        if "assets" in data:
-            assets_data = data["assets"]
-            if isinstance(assets_data, dict) and "items" in assets_data:
-                items = assets_data["items"]
-                if items and isinstance(items, list):
-                    item = items[0]
-                    if isinstance(item, dict) and "id" in item:
-                        return item["id"]
-            elif isinstance(assets_data, list) and assets_data:
-                item = assets_data[0]
-                if isinstance(item, dict) and "id" in item:
-                    return item["id"]
-        if "items" in data and isinstance(data["items"], list) and data["items"]:
-            item = data["items"][0]
-            if isinstance(item, dict) and "id" in item:
-                return item["id"]
-        if "result" in data and isinstance(data["result"], dict):
-            items = data["result"].get("items", [])
-            if items:
-                item = items[0]
-                if isinstance(item, dict) and "id" in item:
-                    return item["id"]
-        if "assets" in data and isinstance(data["assets"], list) and data["assets"]:
-            item = data["assets"][0]
-            if isinstance(item, dict) and "id" in item:
-                return item["id"]
-    return None
-
-
-def _get_existing_asset_id(headers):
-    attempts = [
-        ("POST", f"{IMMICH_URL}/api/search/metadata", {"page": 1, "size": 1}),
-        ("POST", f"{IMMICH_URL}/api/search/random", {"count": 1}),
-    ]
-    for method, endpoint, payload in attempts:
-        try:
-            resp = requests.post(endpoint, headers=headers, json=payload, timeout=10)
-            if resp.status_code != 200:
-                continue
-            asset_id = _extract_asset_id_from_response(resp.json())
-            if asset_id:
-                return asset_id
-        except Exception:
-            continue
-    return None
-
-
-def _get_existing_album_id(headers):
-    try:
-        resp = requests.get(f"{IMMICH_URL}/api/albums", headers=headers, timeout=10)
-        if resp.status_code == 200:
-            albums = resp.json()
-            if isinstance(albums, list) and albums:
-                for album in albums:
-                    if isinstance(album, dict) and album.get("id"):
-                        album_name = album.get("albumName", "")
-                        if not album_name.startswith("_perm_") and not album_name.startswith("_test_"):
-                            return album["id"], album_name
-                return albums[0]["id"], albums[0].get("albumName", "")
-    except Exception:
-        pass
-    return None, None
+# --- IMMICH API ---
+def _immich_request(method, path, api_key, *, expected=(200,), timeout=10, **kwargs):
+    # The custom API key must never be forwarded to a redirect target.
+    response = requests.request(
+        method, f"{IMMICH_URL}/api/{path}",
+        headers={"x-api-key": api_key, "Accept": "application/json"},
+        timeout=timeout, allow_redirects=False, **kwargs,
+    )
+    if response.status_code not in expected:
+        raise ValueError(f"Immich {method} {path} — HTTP {response.status_code}")
+    return response
 
 
 def _check_api_key_permissions_sync(api_key: str) -> dict:
-    results = {perm: {"status": False, "message": "Не проверено"} for perm in REQUIRED_PERMISSIONS}
-    headers = {"x-api-key": api_key, "Accept": "application/json"}
-
-    # 1. user.read / asset / asset.read
-    try:
-        resp = requests.get(f"{IMMICH_URL}/api/users/me", headers=headers, timeout=10)
-        if resp.status_code == 200:
-            for k in ("user.read", "asset", "asset.read"):
-                results[k] = {"status": True, "message": "✅ OK"}
-        elif resp.status_code == 403:
-            for k in ("user.read", "asset", "asset.read"):
-                results[k] = {"status": False, "message": "❌ Нет доступа (403)"}
-        else:
-            detail = _get_error_detail(resp)
-            results["user.read"] = {"status": False, "message": f"⚠️ Ошибка {resp.status_code}: {detail}"}
-    except Exception as e:
-        results["user.read"] = {"status": False, "message": f"❌ Ошибка: {str(e)[:80]}"}
-
-    # 2. album / album.read
-    try:
-        resp = requests.get(f"{IMMICH_URL}/api/albums", headers=headers, timeout=10)
-        if resp.status_code == 200:
-            results["album"] = {"status": True, "message": "✅ OK"}
-            results["album.read"] = {"status": True, "message": "✅ OK"}
-        elif resp.status_code == 403:
-            results["album.read"] = {"status": False, "message": "❌ Нет доступа (403)"}
-        else:
-            results["album.read"] = {"status": False,
-                                     "message": f"⚠️ Ошибка {resp.status_code}: {_get_error_detail(resp)}"}
-    except Exception as e:
-        results["album.read"] = {"status": False, "message": f"❌ Ошибка: {str(e)[:80]}"}
-
-    # 3. album.create
-    test_album_id = None
-    try:
-        test_album_name = f"_perm_test_{uuid.uuid4().hex[:12]}"
-        resp = requests.post(f"{IMMICH_URL}/api/albums", headers=headers,
-                             json={"albumName": test_album_name}, timeout=10)
-        if resp.status_code in (200, 201):
-            test_album_id = resp.json().get("id")
-            results["album.create"] = {"status": True, "message": "✅ OK"}
-            try:
-                del_resp = requests.delete(f"{IMMICH_URL}/api/albums/{test_album_id}",
-                                           headers=headers, timeout=10)
-                if del_resp.status_code not in (200, 204):
-                    results["album.create"]["message"] = "✅ OK (альбом не удалён)"
-                test_album_id = None
-            except Exception:
-                pass
-        elif resp.status_code == 403:
-            results["album.create"] = {"status": False, "message": "❌ Нет доступа (403)"}
-        else:
-            results["album.create"] = {"status": False,
-                                       "message": f"⚠️ Ошибка {resp.status_code}: {_get_error_detail(resp)}"}
-    except Exception as e:
-        results["album.create"] = {"status": False, "message": f"❌ Ошибка: {str(e)[:80]}"}
-    finally:
-        if test_album_id:
-            try:
-                requests.delete(f"{IMMICH_URL}/api/albums/{test_album_id}", headers=headers, timeout=10)
-            except Exception:
-                pass
-
-    # 4. Существующий ассет/альбом
-    existing_asset_id = _get_existing_asset_id(headers)
-    existing_album_id, existing_album_name = _get_existing_album_id(headers)
-    created_test_asset = False
-
-    if not existing_asset_id:
-        test_file_path = os.path.join(TEMP_DIR, f"perm_test_{uuid.uuid4().hex[:12]}.jpg")
-        try:
-            img = Image.new('RGB', (1920, 1080), color=(120, 80, 200))
-            img.save(test_file_path, format='JPEG', quality=90)
-            now_iso = datetime.now().isoformat()
-            with open(test_file_path, 'rb') as f:
-                files = {"assetData": ("perm_test.jpg", f, "image/jpeg")}
-                data = {
-                    "deviceAssetId": f"perm-check-{uuid.uuid4().hex}",
-                    "deviceId": "tg-immich-bot-perm-check",
-                    "fileCreatedAt": now_iso,
-                    "fileModifiedAt": now_iso,
-                    "isFavorite": "false",
-                }
-                resp = requests.post(f"{IMMICH_URL}/api/assets", headers=headers,
-                                     files=files, data=data, timeout=30)
-                if resp.status_code in (200, 201):
-                    existing_asset_id = resp.json().get("id")
-                    created_test_asset = True
-        except Exception:
-            pass
-        finally:
-            if os.path.exists(test_file_path):
-                try:
-                    os.remove(test_file_path)
-                except Exception:
-                    pass
-
-    # 5. asset.download
-    if existing_asset_id:
-        try:
-            dl = requests.get(f"{IMMICH_URL}/api/assets/{existing_asset_id}/original",
-                              headers=headers, timeout=30)
-            if dl.status_code == 200:
-                results["asset.download"] = {"status": True, "message": "✅ OK"}
-            elif dl.status_code == 403:
-                results["asset.download"] = {"status": False, "message": "❌ Нет доступа (403)"}
-            else:
-                results["asset.download"] = {"status": False, "message": f"⚠️ Ошибка {dl.status_code}"}
-        except Exception as e:
-            results["asset.download"] = {"status": False, "message": f"❌ Ошибка: {str(e)[:80]}"}
-    else:
-        results["asset.download"] = {"status": False, "message": "ℹ️ Невозможно проверить (нет ассетов)"}
-
-    # 6. asset.update
-    if existing_asset_id:
-        original_description = ""
-        try:
-            gr = requests.get(f"{IMMICH_URL}/api/assets/{existing_asset_id}", headers=headers, timeout=10)
-            if gr.status_code == 200:
-                original_description = gr.json().get("description") or ""
-            ur = requests.put(f"{IMMICH_URL}/api/assets/{existing_asset_id}", headers=headers,
-                              json={"description": f"perm_test_{uuid.uuid4().hex[:8]}"}, timeout=10)
-            if ur.status_code == 200:
-                results["asset.update"] = {"status": True, "message": "✅ OK"}
-            elif ur.status_code == 403:
-                results["asset.update"] = {"status": False, "message": "❌ Нет доступа (403)"}
-            else:
-                results["asset.update"] = {"status": False, "message": f"⚠️ Ошибка {ur.status_code}"}
-        except Exception as e:
-            results["asset.update"] = {"status": False, "message": f"❌ Ошибка: {str(e)[:80]}"}
-        finally:
-            try:
-                requests.put(f"{IMMICH_URL}/api/assets/{existing_asset_id}", headers=headers,
-                             json={"description": original_description}, timeout=10)
-            except Exception:
-                pass
-    else:
-        results["asset.update"] = {"status": False, "message": "ℹ️ Невозможно проверить (нет ассетов)"}
-
-    # 7. albumAsset.create
-    if existing_asset_id and existing_album_id:
-        try:
-            r = requests.put(f"{IMMICH_URL}/api/albums/{existing_album_id}/assets", headers=headers,
-                             json={"ids": [existing_asset_id]}, timeout=10)
-            if r.status_code == 200:
-                results["albumAsset.create"] = {"status": True,
-                                                "message": f"✅ OK (добавлен в '{existing_album_name}')"}
-            elif r.status_code == 403:
-                results["albumAsset.create"] = {"status": False, "message": "❌ Нет доступа (403)"}
-            else:
-                results["albumAsset.create"] = {"status": False, "message": f"⚠️ Ошибка {r.status_code}"}
-        except Exception as e:
-            results["albumAsset.create"] = {"status": False, "message": f"❌ Ошибка: {str(e)[:80]}"}
-    else:
-        results["albumAsset.create"] = {"status": False,
-                                        "message": "ℹ️ Невозможно проверить (нет ассетов или альбомов)"}
-
-    # 8. asset.upload
-    if existing_asset_id and not created_test_asset:
-        try:
-            gr = requests.get(f"{IMMICH_URL}/api/assets/{existing_asset_id}", headers=headers, timeout=10)
-            if gr.status_code == 200:
-                info = gr.json()
-                device_asset_id = info.get("deviceAssetId", f"perm-check-{uuid.uuid4().hex}")
-                original_filename = info.get("originalFileName", "test.jpg")
-                file_created_at = info.get("fileCreatedAt", datetime.now().isoformat())
-                file_modified_at = info.get("fileModifiedAt", datetime.now().isoformat())
-
-                dl = requests.get(f"{IMMICH_URL}/api/assets/{existing_asset_id}/original",
-                                  headers=headers, timeout=30)
-                if dl.status_code == 200:
-                    files = {"assetData": (original_filename, BytesIO(dl.content))}
-                    data = {
-                        "deviceAssetId": device_asset_id,
-                        "deviceId": "tg-immich-bot-perm-check",
-                        "fileCreatedAt": file_created_at,
-                        "fileModifiedAt": file_modified_at,
-                        "isFavorite": "false",
-                    }
-                    r = requests.post(f"{IMMICH_URL}/api/assets", headers=headers,
-                                      files=files, data=data, timeout=30)
-                    if r.status_code in (200, 201):
-                        rj = r.json()
-                        st = rj.get("status", "")
-                        if st == "duplicate":
-                            results["asset.upload"] = {"status": True, "message": "✅ OK (duplicate)"}
-                        elif st == "created":
-                            results["asset.upload"] = {"status": True, "message": "✅ OK (created)"}
-                            nid = rj.get("id")
-                            if nid:
-                                try:
-                                    requests.delete(f"{IMMICH_URL}/api/assets", headers=headers,
-                                                    json={"ids": [nid]}, timeout=10)
-                                except Exception:
-                                    pass
-                        else:
-                            results["asset.upload"] = {"status": True, "message": "✅ OK"}
-                    elif r.status_code == 409:
-                        results["asset.upload"] = {"status": True, "message": "✅ OK (duplicate 409)"}
-                    elif r.status_code == 403:
-                        results["asset.upload"] = {"status": False, "message": "❌ Нет доступа (403)"}
-                    else:
-                        results["asset.upload"] = {"status": False,
-                                                   "message": f"⚠️ Ошибка {r.status_code}: {_get_error_detail(r)}"}
-        except Exception as e:
-            results["asset.upload"] = {"status": False, "message": f"❌ Ошибка: {str(e)[:80]}"}
-    elif created_test_asset:
-        results["asset.upload"] = {"status": True, "message": "✅ OK (через тестовый ассет)"}
-    else:
-        results["asset.upload"] = {"status": False, "message": "ℹ️ Невозможно проверить (нет ассетов)"}
-
-    if created_test_asset and existing_asset_id:
-        try:
-            requests.delete(f"{IMMICH_URL}/api/assets", headers=headers,
-                            json={"ids": [existing_asset_id]}, timeout=10)
-        except Exception:
-            pass
-
-    return results
+    """Read the key's scopes without modifying albums or user photos."""
+    info = _immich_request("GET", "api-keys/me", api_key).json()
+    permissions = info.get("permissions") if isinstance(info, dict) else None
+    if not isinstance(permissions, list) or not all(isinstance(p, str) for p in permissions):
+        raise ValueError("Immich не вернул список прав API-ключа")
+    return {p: "all" in permissions or p in permissions for p in REQUIRED_PERMISSIONS}
 
 
 async def check_api_key_permissions(api_key: str) -> dict:
-    """Не блокирует event loop — вся тяжёлая работа в пуле потоков."""
     return await run_io(_check_api_key_permissions_sync, api_key)
 
 
 def format_permissions_report(results: dict) -> str:
     lines = []
-    has_failure = False
-    has_info = False
-
     for perm, description in REQUIRED_PERMISSIONS.items():
-        status = results.get(perm, {}).get("status", False)
-        message = results.get(perm, {}).get("message", "Не проверено")
-        is_info = "ℹ️" in message or "Невозможно проверить" in message
-
-        if is_info:
-            icon, has_info = "ℹ️", True
-        elif status:
-            icon = "✅"
-        else:
-            icon, has_failure = "❌", True
-
+        icon = "✅" if results.get(perm) else "❌"
         lines.append(f"{icon} <code>{perm}</code> — {description}")
-        if not status and not is_info and "Не проверено" not in message:
-            lines.append(f"   └─ {message}")
-
-    if not has_failure:
-        if has_info:
-            lines.insert(0, "✅ <b>Основные права присутствуют!</b>\n")
-            lines.append("\nℹ️ <i>Некоторые права не удалось проверить автоматически "
-                         "(нет ассетов/альбомов). Это нормально для нового аккаунта.</i>")
-        else:
-            lines.insert(0, "✅ <b>Все необходимые права присутствуют!</b>\n")
-    else:
-        lines.insert(0, "⚠️ <b>Некоторые права отсутствуют:</b>\n")
-        lines.append("\n💡 Создайте новый API-ключ и вручную отметьте ровно 10 разрешений из списка выше.")
-
     return "\n".join(lines)
 
 
@@ -853,40 +533,59 @@ async def update_history_async(album, photographer, chat_id=None):
     await run_io(update_history, album, photographer, chat_id)
 
 
+def _immich_id(value):
+    """Reject missing or malformed IDs before building paths or confirming an import."""
+    if not isinstance(value, str) or str(uuid.UUID(value)) != value:
+        raise ValueError("Immich вернул некорректный ID")
+    return value
+
+
+def _album_key(name, api_key):
+    return hashlib.sha256(api_key.encode()).digest(), name.casefold()
+
+
 def get_or_create_album(requested_name, api_key):
-    if not requested_name or len(str(requested_name).strip()) < 2:
-        requested_name = "Telegram Upload"
+    name = (requested_name or "").strip() or "Telegram Upload"
+    key = _album_key(name, api_key)
+    with ALBUM_LOCKS[hash(key) % len(ALBUM_LOCKS)]:
+        if key in ALBUM_CACHE:
+            return ALBUM_CACHE[key]
 
-    api_key_hash = hashlib.md5(api_key.encode()).hexdigest()[:12]
-    cache_key = (api_key_hash, str(requested_name).lower())
+        albums = _immich_request("GET", "albums", api_key).json()
+        if not isinstance(albums, list):
+            raise ValueError("Immich не вернул список альбомов")
+        for album in albums:
+            if album["albumName"].casefold() == name.casefold():
+                album_id = _immich_id(album["id"])
+                break
+        else:
+            created = _immich_request(
+                "POST", "albums", api_key, expected=(200, 201), json={"albumName": name}
+            ).json()
+            album_id = _immich_id(created["id"])
 
-    if cache_key in ALBUM_CACHE:
-        return ALBUM_CACHE[cache_key]
+        ALBUM_CACHE[key] = album_id
+        return album_id
 
-    headers = {"x-api-key": api_key, "Accept": "application/json"}
+
+def _add_to_album(name, asset_id, api_key):
+    album_id = get_or_create_album(name, api_key)
     try:
-        resp = requests.get(f"{IMMICH_URL}/api/albums", headers=headers, timeout=10)
-        if resp.status_code == 200:
-            for album in resp.json():
-                if album["albumName"].lower() == str(requested_name).lower():
-                    ALBUM_CACHE[cache_key] = album["id"]
-                    return album["id"]
-
-        fallback_name = "Telegram Upload"
-        fallback_cache_key = (api_key_hash, fallback_name.lower())
-        if fallback_cache_key in ALBUM_CACHE:
-            return ALBUM_CACHE[fallback_cache_key]
-
-        logging.info(f"Альбом '{requested_name}' не найден. Создаю '{fallback_name}'...")
-        cr = requests.post(f"{IMMICH_URL}/api/albums", headers=headers,
-                           json={"albumName": fallback_name}, timeout=10)
-        if cr.status_code in (200, 201):
-            nid = cr.json()["id"]
-            ALBUM_CACHE[fallback_cache_key] = nid
-            return nid
-    except Exception as e:
-        logging.error(f"Ошибка работы с альбомами: {e}")
-    return None
+        results = _immich_request(
+            "PUT", f"albums/{album_id}/assets", api_key, json={"ids": [asset_id]}
+        ).json()
+        # A 200 response can still contain an error for an individual asset.
+        if isinstance(results, list) and len(results) == 1:
+            item = results[0]
+            if item.get("id") == asset_id and (
+                item.get("success") is True or item.get("error") == "duplicate"
+            ):
+                return
+        raise ValueError("Immich не подтвердил добавление в альбом")
+    except Exception:
+        # A deleted album must be resolved again on retry.
+        ALBUM_CACHE.pop(_album_key(name, api_key), None)
+        raise
 
 
 def parse_tags(text):
@@ -976,95 +675,80 @@ def calculate_checksum(file_path):
 
 
 def find_asset_by_checksum_sync(checksum, api_key):
-    headers = {"x-api-key": api_key, "Accept": "application/json"}
-    try:
-        resp = requests.post(f"{IMMICH_URL}/api/assets/check", headers=headers,
-                             json={"checksums": [checksum]}, timeout=15)
-        if resp.status_code == 200:
-            data = resp.json()
-            if data.get("results"):
-                existing = data["results"][0]
-                if existing.get("action") == "reject":
-                    return existing.get("assetId")
-    except Exception as e:
-        logging.error(f"Ошибка проверки checksum: {e}")
-    return None
+    # 'id' echoes our local reference. Only 'assetId' identifies a stored photo.
+    data = _immich_request(
+        "POST", "assets/bulk-upload-check", api_key, timeout=15,
+        json={"assets": [{"id": "0", "checksum": checksum}]},
+    ).json()
+    results = data["results"]
+    if isinstance(results, list) and len(results) == 1:
+        item = results[0]
+        if (item.get("id") == "0" and item.get("action") == "reject"
+                and item.get("reason") == "duplicate" and not item.get("isTrashed")):
+            return _immich_id(item.get("assetId"))
+    raise ValueError("Нет подтверждённого дубликата вне корзины Immich")
 
 
-# --- UPLOAD ---
+def _upload_asset(file_path, original_name, date, api_key):
+    # Watch-folder mtimes are local naive datetimes. Immich requires a UTC offset.
+    timestamp = date.astimezone(timezone.utc).isoformat()
+    with open(file_path, "rb") as stream:
+        response = _immich_request(
+            "POST", "assets", api_key, timeout=120, expected=(200, 201, 409),
+            files={"assetData": (original_name, stream)},
+            data={"fileCreatedAt": timestamp, "fileModifiedAt": timestamp, "isFavorite": "false"},
+        )
+
+    reported_id = None
+    if response.status_code != 409:
+        result = response.json()
+        if result.get("status") == "created":
+            return "success", _immich_id(result.get("id"))
+        if result.get("status") != "duplicate":
+            raise ValueError("Неизвестный статус загрузки Immich")
+        reported_id = result.get("id")
+
+    # The upload response alone does not distinguish a trashed duplicate.
+    existing_id = find_asset_by_checksum_sync(calculate_checksum(file_path), api_key)
+    if reported_id is not None and reported_id != existing_id:
+        raise ValueError("ID дубликата не совпадает с результатом проверки SHA-1")
+    return "duplicate", existing_id
+
+
 def _upload_file_path_to_immich_sync(file_path, original_name, telegram_date, message_id,
                                      user_api_key, override_date=None, extra_album=None,
                                      fotografo=None, caption=None):
     try:
-        real_date = override_date or telegram_date
-        headers = {"x-api-key": user_api_key, "Accept": "application/json"}
-
-        with open(file_path, 'rb') as f:
-            files = {"assetData": (original_name, f)}
-            data = {
-                "deviceAssetId": f"tg-{original_name}-{message_id}",
-                "deviceId": "telegram-bot",
-                "fileCreatedAt": real_date.isoformat(),
-                "fileModifiedAt": real_date.isoformat(),
-                "isFavorite": "false",
-            }
-            resp = requests.post(f"{IMMICH_URL}/api/assets", headers=headers,
-                                 files=files, data=data, timeout=120)
-
-        asset_id = None
-        status = "error"
-
-        if resp.status_code in (200, 201):
-            rj = resp.json()
-            asset_id = rj.get("id")
-            if rj.get("status") == "duplicate":
-                status = "duplicate"
-                if not asset_id:
-                    asset_id = find_asset_by_checksum_sync(calculate_checksum(file_path), user_api_key)
-            else:
-                status = "success"
-        elif resp.status_code == 409:
-            status = "duplicate"
-            asset_id = find_asset_by_checksum_sync(calculate_checksum(file_path), user_api_key)
-
-        if not asset_id:
-            return status, None
-
-        description_parts = []
-        if caption:
-            cc = clean_caption(caption)
-            if cc:
-                description_parts.append(cc)
+        status, asset_id = _upload_asset(
+            file_path, original_name, override_date or telegram_date, user_api_key
+        )
+        description_parts = [clean_caption(caption)]
         if fotografo:
             description_parts.append(f"Fotografo: {fotografo}")
+        description = "\n\n".join(filter(None, description_parts))
+        if description:
+            updated = _immich_request(
+                "PATCH", f"assets/{asset_id}", user_api_key, json={"description": description}
+            ).json()
+            if updated.get("id") != asset_id:
+                raise ValueError("Immich не подтвердил обновление описания")
 
-        if description_parts:
-            try:
-                requests.put(f"{IMMICH_URL}/api/assets/{asset_id}", headers=headers,
-                             json={"description": "\n\n".join(description_parts)}, timeout=10)
-            except Exception as e:
-                logging.error(f"Desc upd error: {e}")
-
-        target_ids = []
-        aid = get_or_create_album(extra_album, user_api_key)
-        if aid:
-            target_ids.append(aid)
-        if fotografo:
-            fid = get_or_create_album(fotografo, user_api_key)
-            if fid:
-                target_ids.append(fid)
-
-        for alb_id in set(target_ids):
-            try:
-                requests.put(f"{IMMICH_URL}/api/albums/{alb_id}/assets", headers=headers,
-                             json={"ids": [asset_id]}, timeout=10)
-            except Exception as e:
-                logging.warning(f"Не удалось добавить в альбом {alb_id}: {e}")
-
+        album = (extra_album or "").strip() or "Telegram Upload"
+        _add_to_album(album, asset_id, user_api_key)
+        if fotografo and fotografo.strip().casefold() != album.casefold():
+            _add_to_album(fotografo.strip(), asset_id, user_api_key)
         return status, asset_id
-    except Exception as e:
-        logging.error(f"Upload error: {e}")
+    except Exception as exc:
+        logging.error("Immich import failed for message %s: %s", message_id, exc)
         return "error", None
+
+
+def _upload_report(status):
+    if status == "success":
+        return "✅ Файл загружен."
+    if status == "duplicate":
+        return "♻️ Файл уже есть в Immich. Альбомы обработаны."
+    return "❌ Не удалось завершить импорт в Immich. Проверьте /status и повторите отправку."
 
 
 async def upload_file_path_to_immich(file_path, original_name, telegram_date, message_id,
@@ -1204,6 +888,8 @@ async def process_directory_content(directory, msg_date, msg_id, user_config: di
     async def _process_one(root, file):
         async with job_sem:
             full_p = os.path.join(root, file)
+            if os.path.abspath(full_p) == os.path.abspath(LOCK_FILE_PATH):
+                return
             if not await is_file_stable_async(full_p, wait_time=0):
                 return
 
@@ -1217,9 +903,6 @@ async def process_directory_content(directory, msg_date, msg_id, user_config: di
                     final_alb = p_alb
                 if p_foto and not final_foto:
                     final_foto = p_foto
-                if final_alb:
-                    current_job_albums.add(final_alb)
-
                 fb_date = msg_date
                 if str(msg_id).startswith("watch"):
                     try:
@@ -1236,11 +919,13 @@ async def process_directory_content(directory, msg_date, msg_id, user_config: di
                 )
 
                 if status in ("success", "duplicate"):
+                    if final_alb:
+                        current_job_albums.add(final_alb)
                     try:
                         await run_io(os.remove, full_p)
-                    except Exception:
-                        pass
-                    total_stats["success" if status == "success" else "duplicate"] += 1
+                    except OSError as exc:
+                        logging.warning("Не удалось удалить обработанный файл %s: %s", full_p, exc)
+                    total_stats[status] += 1
                 else:
                     total_stats["error"] += 1
             else:
@@ -1270,7 +955,11 @@ async def process_directory_content(directory, msg_date, msg_id, user_config: di
     CHUNK = 64
     for i in range(0, total_count, CHUNK):
         chunk = all_items[i:i + CHUNK]
-        await asyncio.gather(*[_process_one(r, f) for r, f in chunk], return_exceptions=True)
+        outcomes = await asyncio.gather(*[_process_one(r, f) for r, f in chunk], return_exceptions=True)
+        for outcome in outcomes:
+            if isinstance(outcome, Exception):
+                logging.error("Import item failed: %s", outcome)
+                total_stats["error"] += 1
 
     if progress_msg:
         try:
@@ -1334,7 +1023,7 @@ async def watch_folder_task(app):
                 report = (f"📂 <b>Importazione Completata!</b>\n"
                           f"✅ {stats['success']} Caricati\n♻️ {stats['duplicate']} Duplicati")
                 if albums:
-                    report += f"\n📂 <b>Album:</b> {', '.join(albums)}"
+                    report += f"\n📂 <b>Album:</b> {escape(', '.join(albums))}"
                 if stats['unsupported'] > 0:
                     report += f"\n⚠️ {stats['unsupported']} Non supportati"
                 if stats['error'] > 0:
@@ -1360,12 +1049,12 @@ async def handle_setup(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             f"⚙️ <b>Настройка аккаунта Immich</b>\n\n"
             f"Используйте команду:\n<code>/setup ВАШ_API_КЛЮЧ</code>\n\n"
-            f"<b>Необходимые права API-ключа (ровно 10):</b>\n{permissions_list}\n\n"
+            f"<b>Необходимые права API-ключа</b>\n{permissions_list}\n\n"
             f"<b>Как создать ключ:</b>\n"
             f"1. Откройте Immich → Профиль → Account Settings\n"
             f"2. Перейдите в раздел <b>API Keys</b>\n"
             f"3. Нажмите <b>New API Key</b>\n"
-            f"4. Вручную отметьте все 10 разрешений из списка выше\n"
+            f"4. Отметьте все разрешения из списка выше\n"
             f"5. Нажмите <b>Generate</b> и скопируйте ключ\n"
             f"6. Отправьте: <code>/setup &lt;ключ&gt;</code>\n\n"
             f"💡 <b>Важно:</b> Не используйте разрешение <b>All</b>.",
@@ -1377,15 +1066,7 @@ async def handle_setup(update: Update, context: ContextTypes.DEFAULT_TYPE):
     status_msg = await update.message.reply_text("⏳ Проверяю ключ и необходимые права...")
 
     try:
-        def _fetch_me():
-            return requests.get(f"{IMMICH_URL}/api/users/me",
-                                headers={"x-api-key": api_key, "Accept": "application/json"},
-                                timeout=10)
-
-        resp = await run_io(_fetch_me)
-        if resp.status_code != 200:
-            await status_msg.edit_text(f"❌ Неверный API ключ или ошибка подключения.\nКод: {resp.status_code}")
-            return
+        resp = await run_io(_immich_request, "GET", "users/me", api_key)
 
         email = resp.json().get("email")
         if not email:
@@ -1395,12 +1076,13 @@ async def handle_setup(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await status_msg.edit_text("⏳ Проверяю наличие всех необходимых прав API-ключа...")
         permissions_results = await check_api_key_permissions(api_key)
 
-        has_failure = any(
-            not r.get("status", False)
-            and "ℹ️" not in r.get("message", "")
-            and "Невозможно проверить" not in r.get("message", "")
-            for r in permissions_results.values()
-        )
+        report = format_permissions_report(permissions_results)
+        if not all(permissions_results.values()):
+            await status_msg.edit_text(
+                f"⚠️ Недостаточно прав. Привязка не изменена.\n\n{report}\n\n"
+                "Проверьте разрешения и повторите /setup.", parse_mode="HTML"
+            )
+            return
 
         def _save():
             mapping = load_user_mapping()
@@ -1409,15 +1091,9 @@ async def handle_setup(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         await run_io(_save)
 
-        report = format_permissions_report(permissions_results)
-        if not has_failure:
-            final = (f"✅ <b>Аккаунт успешно настроен!</b>\n\n📧 Email: <code>{email}</code>\n"
-                     f"🆔 Telegram ID: <code>{user_id}</code>\n\n{report}\n\n"
-                     f"Теперь вы можете отправлять фото и видео.")
-        else:
-            final = (f"⚠️ <b>Аккаунт настроен, но есть проблемы с правами!</b>\n\n📧 Email: <code>{email}</code>\n"
-                     f"🆔 Telegram ID: <code>{user_id}</code>\n\n{report}\n\n"
-                     f"💡 Проверьте разрешения и повторите /setup.")
+        final = (f"✅ <b>Аккаунт успешно настроен!</b>\n\n📧 Email: <code>{escape(email)}</code>\n"
+                 f"🆔 Telegram ID: <code>{user_id}</code>\n\n{report}\n\n"
+                 "Теперь вы можете отправлять фото и видео.")
 
         await status_msg.edit_text(final, parse_mode="HTML")
     except requests.exceptions.ConnectionError:
@@ -1442,25 +1118,14 @@ async def handle_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         permissions_results = await check_api_key_permissions(user_config["api_key"])
         report = format_permissions_report(permissions_results)
 
-        has_failure = any(
-            not r.get("status", False)
-            and "ℹ️" not in r.get("message", "")
-            and "Невозможно проверить" not in r.get("message", "")
-            for r in permissions_results.values()
-        )
+        has_failure = not all(permissions_results.values())
+        resp = await run_io(_immich_request, "GET", "users/me", user_config["api_key"])
+        user_info = resp.json()
 
-        def _me():
-            return requests.get(f"{IMMICH_URL}/api/users/me",
-                                headers={"x-api-key": user_config["api_key"], "Accept": "application/json"},
-                                timeout=10)
-
-        resp = await run_io(_me)
-        user_info = resp.json() if resp.status_code == 200 else {}
-
-        st = f"📊 <b>Статус аккаунта</b>\n\n📧 <b>Email:</b> <code>{user_config['email']}</code>\n"
+        st = f"📊 <b>Статус аккаунта</b>\n\n📧 <b>Email:</b> <code>{escape(user_config['email'])}</code>\n"
         st += f"🆔 <b>Telegram ID:</b> <code>{user_id}</code>\n"
         if user_info.get('name'):
-            st += f"👤 <b>Имя:</b> {user_info.get('name')}\n"
+            st += f"👤 <b>Имя:</b> {escape(user_info['name'])}\n"
 
         api_key = user_config["api_key"]
         masked = api_key[:6] + "••••••••" + api_key[-4:] if len(api_key) > 12 else "••••••"
@@ -1658,9 +1323,15 @@ async def _process_media(update: Update, context: ContextTypes.DEFAULT_TYPE, use
                     logging.info(f"✅ Скачано: {dest_path} ({size / 1048576:.1f} МБ)")
 
                     if not is_archive:
-                        new_path = dest_path + ".zip"
-                        await run_io(os.rename, dest_path, new_path)
-                        dest_path, fname = new_path, fname + ".zip"
+                        status, _ = await upload_file_path_to_immich(
+                            dest_path, fname, msg.date, msg.message_id, user_api_key=api_key,
+                            extra_album=tags[0], fotografo=tags[1], caption=raw_caption
+                        )
+                        await run_io(_rmtree_sync, job_dir)
+                        await context.bot.edit_message_text(
+                            chat_id=msg.chat_id, message_id=sm.message_id, text=_upload_report(status)
+                        )
+                        return
 
                     stats, albums = await process_directory_content(
                         job_dir, msg.date, msg.message_id,
@@ -1671,8 +1342,10 @@ async def _process_media(update: Update, context: ContextTypes.DEFAULT_TYPE, use
 
                     rep = (f"📦 <b>Большой архив обработан!</b>\n"
                            f"✅ {stats['success']} Фото\n♻️ {stats['duplicate']} Дубликатов")
+                    if stats["error"]:
+                        rep += f"\n❌ Ошибок импорта — {stats['error']}"
                     if albums:
-                        rep += f"\n📂 <b>Альбомы:</b> {', '.join(albums)}"
+                        rep += f"\n📂 <b>Альбомы:</b> {escape(', '.join(albums))}"
                     await context.bot.edit_message_text(chat_id=msg.chat_id, message_id=sm.message_id,
                                                         text=rep, parse_mode="HTML")
                     return
@@ -1724,7 +1397,7 @@ async def _process_media(update: Update, context: ContextTypes.DEFAULT_TYPE, use
                     caption=raw_caption
                 )
                 await run_io(_rmtree_sync, job_dir)
-                report = "✅ Видео загружено!" if status == "success" else "♻️ Дубликат (теги обновлены)."
+                report = _upload_report(status)
                 await context.bot.edit_message_text(chat_id=msg.chat_id, message_id=sm.message_id,
                                                     text=report, parse_mode="HTML")
                 return
@@ -1770,7 +1443,7 @@ async def _process_media(update: Update, context: ContextTypes.DEFAULT_TYPE, use
                     caption=raw_caption
                 )
                 await run_io(_rmtree_sync, job_dir)
-                report = "✅ Видео загружено!" if status == "success" else "♻️ Дубликат (теги обновлены)."
+                report = _upload_report(status)
                 await context.bot.edit_message_text(chat_id=msg.chat_id, message_id=sm.message_id,
                                                     text=report, parse_mode="HTML")
                 return
@@ -1807,8 +1480,10 @@ async def _process_media(update: Update, context: ContextTypes.DEFAULT_TYPE, use
             )
             await run_io(_rmtree_sync, job_dir)
             rep = f"📦 <b>Elaborato!</b>\n✅ {stats['success']} Foto\n♻️ {stats['duplicate']} Duplicati"
+            if stats["error"]:
+                rep += f"\n❌ Ошибок импорта — {stats['error']}"
             if albums:
-                rep += f"\n📂 <b>Album:</b> {', '.join(albums)}"
+                rep += f"\n📂 <b>Album:</b> {escape(', '.join(albums))}"
             await context.bot.edit_message_text(chat_id=msg.chat_id, message_id=sm.message_id,
                                                 text=rep, parse_mode="HTML")
         else:
@@ -1824,11 +1499,12 @@ async def _process_media(update: Update, context: ContextTypes.DEFAULT_TYPE, use
                 await run_io(os.remove, tmp)
             except Exception:
                 pass
-            report = "✅ Caricata!" if status == "success" else "♻️ Duplicata (Tag Aggiornati)."
-            if tags and tags[0]:
-                report += f"\n📂 Album: {tags[0]}"
-            if tags and len(tags) > 1 and tags[1]:
-                report += f"\n👤 Foto: {tags[1]}"
+            report = _upload_report(status)
+            if status != "error":
+                if tags and tags[0]:
+                    report += f"\n📂 Альбом — {escape(tags[0])}"
+                if tags and len(tags) > 1 and tags[1]:
+                    report += f"\n👤 Фотограф — {escape(tags[1])}"
             await msg.reply_text(report, parse_mode="HTML")
 
 
@@ -1902,9 +1578,11 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await run_io(_rmtree_sync, job_dir)
 
-        rep = f"✅ <b>Completato!</b>\n{stats['success']} Caricati\n{stats['duplicate']} Duplicati"
+        rep = f"📂 Обработано\n✅ Загружено — {stats['success']}\n♻️ Дубликатов — {stats['duplicate']}"
+        if stats["error"]:
+            rep += f"\n❌ Ошибок импорта — {stats['error']}"
         if albums:
-            rep += f"\n📂 Album: {', '.join(albums)}"
+            rep += f"\n📂 Album: {escape(', '.join(albums))}"
         await context.bot.edit_message_text(chat_id=msg.chat_id, message_id=msg.message_id,
                                             text=rep, parse_mode="HTML")
 
@@ -1984,6 +1662,11 @@ async def main():
 
 
 if __name__ == "__main__":
+    if not TOKEN:
+        raise SystemExit("TELEGRAM_TOKEN is required")
+    if os.path.exists(TEMP_DIR):
+        shutil.rmtree(TEMP_DIR)
+    os.makedirs(TEMP_DIR, exist_ok=True)
     request = HTTPXRequest(
         connection_pool_size=16,
         read_timeout=60.0,
@@ -2002,5 +1685,5 @@ if __name__ == "__main__":
     app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_text))
     app.add_handler(MessageHandler(filters.PHOTO | filters.VIDEO | filters.VIDEO_NOTE | filters.Document.ALL,
                                    handle_any_media))
-    print("Bot avviato (v62 - Non-blocking IO + Per-User Fairness + Role Notifications)...")
+    print("Telegram Immich Bot (Immich API v4)")
     asyncio.run(main())
